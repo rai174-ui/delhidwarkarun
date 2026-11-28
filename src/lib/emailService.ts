@@ -25,7 +25,6 @@ async function sendViaResend(
   replyTo: string
 ): Promise<{ ok: boolean; id?: string; error?: string }> {
   try {
-    // Always enforce the verified custom domain sender (never use sandbox onboarding@resend.dev)
     let cleanFrom = (fromAddress || "").trim();
     if (
       !cleanFrom ||
@@ -86,7 +85,7 @@ export async function sendRegistrationConfirmationEmail(
     process.env.SMTP_FROM ||
     `Delhi Dwarka Run 2027 <${smtpUser || "padam@amigoconnect.com"}>`;
 
-  // Option B: Resend HTTP API
+  // Option 1: Resend HTTP API
   const resendApiKey = process.env.RESEND_API_KEY;
   let resendFrom =
     process.env.RESEND_FROM ||
@@ -136,51 +135,7 @@ export async function sendRegistrationConfirmationEmail(
         console.log("Resend email error; falling back to SMTP.");
         // Continue to SMTP block below
       } else {
-        // No SMTP fallback; return error details
-        return {
-          sent: false,
-          participantSent: participantRes.ok,
-          organizerSent: organizerRes.ok,
-          participantError: participantRes.error,
-          organizerError: organizerRes.error,
-          provider: "resend",
-          error: `Participant: ${participantRes.error || "OK"} | Organizer: ${organizerRes.error || "OK"}`,
-        };
-      }
--      const isSandbox = Boolean(
--        participantRes.isSandboxRedirect || organizerRes.isSandboxRedirect
--      );
--      const sandboxOwnerEmail =
--        participantRes.sandboxOwnerEmail || organizerRes.sandboxOwnerEmail;
--
--      // If Resend only delivered to sandbox and SMTP credentials are present, fall through to SMTP to reach actual recipients
--      if ((!hasSentAny || isSandbox) && smtpHost && smtpUser && smtpPass) {
--        console.log("Resend in sandbox mode; falling through to SMTP to reach external recipients...");
--      } else {
--        return {
--          sent: hasSentAny,
--          participantSent: participantRes.ok,
--          organizerSent: organizerRes.ok,
--          participantError: participantRes.error,
--          organizerError: organizerRes.error,
--          provider: "resend",
--          messageId: participantRes.id,
--          organizerMessageId: organizerRes.id,
--          isSandboxRedirect: isSandbox,
--          sandboxOwnerEmail,
--          error:
--            !participantRes.ok || !organizerRes.ok
--              ? `Participant: ${participantRes.error || "OK"} | Organizer: ${organizerRes.error || "OK"}`
--              : isSandbox
--              ? `Delivered to ${sandboxOwnerEmail} (Resend Sandbox Mode). Verify delhidwarkarun.com at resend.com/domains to deliver to runner and organizer.`
--              : undefined,
--        };
--      }
-
-      // If Resend failed and SMTP credentials exist, fall through to SMTP
-      if (!hasSentAny && smtpHost && smtpUser && smtpPass) {
-        console.log("Resend failed; falling through to SMTP...");
-      } else {
+        const hasSentAny = participantRes.ok || organizerRes.ok;
         return {
           sent: hasSentAny,
           participantSent: participantRes.ok,
@@ -201,6 +156,86 @@ export async function sendRegistrationConfirmationEmail(
       // Fall through to SMTP if configured
     }
   }
+
+  // Option 2: SMTP via Nodemailer (Primary or Fallback)
+  if (smtpHost && smtpUser && smtpPass) {
+    try {
+      const transporter = nodemailer.createTransport({
+        host: smtpHost,
+        port: smtpPort,
+        secure: smtpPort === 465,
+        auth: {
+          user: smtpUser,
+          pass: smtpPass,
+        },
+      });
+
+      let pSent = false;
+      let pErr: string | undefined;
+      let pMsgId: string | undefined;
+
+      try {
+        const participantInfo = await transporter.sendMail({
+          from: smtpFrom,
+          to: record.email,
+          replyTo: "padam@amigoconnect.com",
+          subject: participantSubject,
+          html: participantHtml,
+        });
+        pSent = true;
+        pMsgId = participantInfo.messageId;
+      } catch (e: any) {
+        pErr = e?.message;
+      }
+
+      let oSent = false;
+      let oErr: string | undefined;
+      let oMsgId: string | undefined;
+
+      try {
+        const organizerInfo = await transporter.sendMail({
+          from: smtpFrom,
+          to: organizerEmail,
+          replyTo: record.email,
+          subject: organizerSubject,
+          html: organizerHtml,
+        });
+        oSent = true;
+        oMsgId = organizerInfo.messageId;
+      } catch (e: any) {
+        oErr = e?.message;
+      }
+
+      return {
+        sent: pSent || oSent,
+        participantSent: pSent,
+        organizerSent: oSent,
+        participantError: pErr,
+        organizerError: oErr,
+        provider: "smtp",
+        messageId: pMsgId,
+        organizerMessageId: oMsgId,
+        error:
+          !pSent || !oSent
+            ? `Participant: ${pErr || "OK"} | Organizer: ${oErr || "OK"}`
+            : undefined,
+      };
+    } catch (err: any) {
+      console.error("SMTP email send error:", err);
+      return {
+        sent: false,
+        provider: "smtp",
+        error: err?.message || "Failed to send email via SMTP.",
+      };
+    }
+  }
+
+  return {
+    sent: false,
+    error:
+      "Email credentials not configured yet (RESEND_API_KEY or SMTP credentials missing in Railway Variables).",
+  };
+}
 
 /**
  * Generates the official HTML Confirmation & Registration Receipt email for the Participant
@@ -487,226 +522,4 @@ export function buildOrganizerNotificationHtml(record: StoredRegistration): stri
   </table>
 </body>
 </html>`;
-}
-
-
-/**
- * Sends:
- * 1) Official Confirmation & Registration Number email to the registered participant (record.email)
- * 2) Complete Registration Information alert to padam@amigoconnect.com
- */
-export async function sendRegistrationConfirmationEmail(
-  record: StoredRegistration
-): Promise<EmailSendResult> {
-  const regNo = record.registrationNumber || record.bib;
-  const participantSubject = `Registration Confirmed (Reg No: ${regNo}) — Delhi Dwarka Run 2027 (${record.categoryName})`;
-  const organizerSubject = `[New DDR 2027 Registration] Reg No: ${regNo} — ${record.fullName} (${record.categoryName} • ₹${record.amountPaid})`;
-
-  const participantHtml = buildConfirmationEmailHtml(record);
-  const organizerHtml = buildOrganizerNotificationHtml(record);
-  const organizerEmail =
-    process.env.ORGANIZER_NOTIFICATION_EMAIL || "padam@amigoconnect.com";
-
-  // Check SMTP credentials
-  const smtpHost = process.env.SMTP_HOST;
-  const smtpUser = process.env.SMTP_USER;
-  const smtpPass = process.env.SMTP_PASS;
-  const smtpPort = Number(process.env.SMTP_PORT || 587);
-  const smtpFrom =
-    process.env.SMTP_FROM ||
-    `Delhi Dwarka Run 2027 <${smtpUser || "padam@amigoconnect.com"}>`;
-
-  // Option B: Resend HTTP API
-  const resendApiKey = process.env.RESEND_API_KEY;
-  const resendFrom =
-    process.env.RESEND_FROM ||
-    "Delhi Dwarka Run 2027 <noreply@delhidwarkarun.com>";
-
-  if (resendApiKey) {
-    try {
-      const participantRes = await sendViaResend(
-        resendApiKey,
-        resendFrom,
-        [record.email],
-        participantSubject,
-        participantHtml,
-        "padam@amigoconnect.com"
-      );
-
-      const organizerRes = await sendViaResend(
-        resendApiKey,
-        resendFrom,
-        [organizerEmail],
-        organizerSubject,
-        organizerHtml,
-        record.email
-      );
-
-      // If both Resend emails succeeded, return success result
-      if (participantRes.ok && organizerRes.ok) {
-        return {
-          sent: true,
-          participantSent: true,
-          organizerSent: true,
-          provider: "resend",
-          messageId: participantRes.id,
-          organizerMessageId: organizerRes.id,
-        };
-      }
-
-      // If any Resend send failed and SMTP credentials are available, fall back to SMTP
-      if (smtpHost && smtpUser && smtpPass) {
-        console.log("Resend email error; falling back to SMTP.");
-        // Continue to SMTP block below
-      } else {
-        // No SMTP fallback; return error details
-        return {
-          sent: false,
-          participantSent: participantRes.ok,
-          organizerSent: organizerRes.ok,
-          participantError: participantRes.error,
-          organizerError: organizerRes.error,
-          provider: "resend",
-          error: `Participant: ${participantRes.error || "OK"} | Organizer: ${organizerRes.error || "OK"}`,
-        };
-      }
--      const isSandbox = Boolean(
--        participantRes.isSandboxRedirect || organizerRes.isSandboxRedirect
--      );
--      const sandboxOwnerEmail =
--        participantRes.sandboxOwnerEmail || organizerRes.sandboxOwnerEmail;
--
--      // If Resend only delivered to sandbox and SMTP credentials are present, fall through to SMTP to reach actual recipients
--      if ((!hasSentAny || isSandbox) && smtpHost && smtpUser && smtpPass) {
--        console.log("Resend in sandbox mode; falling through to SMTP to reach external recipients...");
--      } else {
--        return {
--          sent: hasSentAny,
--          participantSent: participantRes.ok,
--          organizerSent: organizerRes.ok,
--          participantError: participantRes.error,
--          organizerError: organizerRes.error,
--          provider: "resend",
--          messageId: participantRes.id,
--          organizerMessageId: organizerRes.id,
--          isSandboxRedirect: isSandbox,
--          sandboxOwnerEmail,
--          error:
--            !participantRes.ok || !organizerRes.ok
--              ? `Participant: ${participantRes.error || "OK"} | Organizer: ${organizerRes.error || "OK"}`
--              : isSandbox
--              ? `Delivered to ${sandboxOwnerEmail} (Resend Sandbox Mode). Verify delhidwarkarun.com at resend.com/domains to deliver to runner and organizer.`
--              : undefined,
--        };
--      }
-      const isSandbox = Boolean(
-        participantRes.isSandboxRedirect || organizerRes.isSandboxRedirect
-      );
-      const sandboxOwnerEmail =
-        participantRes.sandboxOwnerEmail || organizerRes.sandboxOwnerEmail;
-
-      // If Resend only delivered to sandbox and SMTP credentials are present, fall through to SMTP to reach actual recipients
-      if ((!hasSentAny || isSandbox) && smtpHost && smtpUser && smtpPass) {
-        console.log("Resend in sandbox mode; falling through to SMTP to reach external recipients...");
-      } else {
-        return {
-          sent: hasSentAny,
-          participantSent: participantRes.ok,
-          organizerSent: organizerRes.ok,
-          participantError: participantRes.error,
-          organizerError: organizerRes.error,
-          provider: "resend",
-          messageId: participantRes.id,
-          organizerMessageId: organizerRes.id,
-          isSandboxRedirect: isSandbox,
-          sandboxOwnerEmail,
-          error:
-            !participantRes.ok || !organizerRes.ok
-              ? `Participant: ${participantRes.error || "OK"} | Organizer: ${organizerRes.error || "OK"}`
-              : isSandbox
-              ? `Delivered to ${sandboxOwnerEmail} (Resend Sandbox Mode). Verify delhidwarkarun.com at resend.com/domains to deliver to runner and organizer.`
-              : undefined,
-        };
-      }
-    } catch (err: any) {
-      console.error("Resend email error:", err);
-      // Fall through to SMTP if configured
-    }
-  }
-
-  // Option A: SMTP via Nodemailer (Primary or Fallback)
-  if (smtpHost && smtpUser && smtpPass) {
-    try {
-      const transporter = nodemailer.createTransport({
-        host: smtpHost,
-        port: smtpPort,
-        secure: smtpPort === 465,
-        auth: {
-          user: smtpUser,
-          pass: smtpPass,
-        },
-      });
-
-      let pSent = false;
-      let pErr: string | undefined;
-      let pMsgId: string | undefined;
-
-      try {
-        const participantInfo = await transporter.sendMail({
-          from: smtpFrom,
-          to: record.email,
-          replyTo: "padam@amigoconnect.com",
-          subject: participantSubject,
-          html: participantHtml,
-        });
-        pSent = true;
-        pMsgId = participantInfo.messageId;
-      } catch (e: any) {
-        pErr = e?.message;
-      }
-
-      let oSent = false;
-      let oErr: string | undefined;
-      let oMsgId: string | undefined;
-
-      try {
-        const organizerInfo = await transporter.sendMail({
-          from: smtpFrom,
-          to: organizerEmail,
-          replyTo: record.email,
-          subject: organizerSubject,
-          html: organizerHtml,
-        });
-        oSent = true;
-        oMsgId = organizerInfo.messageId;
-      } catch (e: any) {
-        oErr = e?.message;
-      }
-
-      return {
-        sent: pSent || oSent,
-        participantSent: pSent,
-        organizerSent: oSent,
-        participantError: pErr,
-        organizerError: oErr,
-        provider: "smtp",
-        messageId: pMsgId,
-        organizerMessageId: oMsgId,
-        error: !pSent || !oSent ? `Participant: ${pErr || "OK"} | Organizer: ${oErr || "OK"}` : undefined,
-      };
-    } catch (err: any) {
-      console.error("SMTP email send error:", err);
-      return {
-        sent: false,
-        provider: "smtp",
-        error: err?.message || "Failed to send email via SMTP.",
-      };
-    }
-  }
-
-  return {
-    sent: false,
-    error:
-      "Email credentials not configured yet (RESEND_API_KEY or SMTP credentials missing in Railway Variables).",
-  };
 }
