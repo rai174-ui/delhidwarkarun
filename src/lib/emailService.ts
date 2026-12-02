@@ -65,7 +65,8 @@ async function sendViaResend(
  * 2) Complete Registration Information alert to padam@amigoconnect.com
  */
 export async function sendRegistrationConfirmationEmail(
-  record: StoredRegistration
+  record: StoredRegistration,
+  options?: { skipOrganizer?: boolean }
 ): Promise<EmailSendResult> {
   const regNo = record.registrationNumber || record.bib;
   const participantSubject = `Registration Confirmed (Reg No: ${regNo}) — Delhi Dwarka Run 2027 (${record.categoryName})`;
@@ -75,6 +76,7 @@ export async function sendRegistrationConfirmationEmail(
   const organizerHtml = buildOrganizerNotificationHtml(record);
   const organizerEmail =
     process.env.ORGANIZER_NOTIFICATION_EMAIL || "padam@amigoconnect.com";
+  const skipOrganizer = Boolean(options?.skipOrganizer);
 
   // Check SMTP credentials
   const smtpHost = process.env.SMTP_HOST;
@@ -109,21 +111,23 @@ export async function sendRegistrationConfirmationEmail(
         "padam@amigoconnect.com"
       );
 
-      const organizerRes = await sendViaResend(
-        resendApiKey,
-        resendFrom,
-        [organizerEmail],
-        organizerSubject,
-        organizerHtml,
-        record.email
-      );
+      const organizerRes = skipOrganizer
+        ? { ok: true, id: undefined as string | undefined, error: undefined as string | undefined }
+        : await sendViaResend(
+            resendApiKey,
+            resendFrom,
+            [organizerEmail],
+            organizerSubject,
+            organizerHtml,
+            record.email
+          );
 
-      // If both Resend emails succeeded, return success result
-      if (participantRes.ok && organizerRes.ok) {
+      // If required Resend emails succeeded, return success result
+      if (participantRes.ok && (skipOrganizer || organizerRes.ok)) {
         return {
           sent: true,
           participantSent: true,
-          organizerSent: true,
+          organizerSent: !skipOrganizer,
           provider: "resend",
           messageId: participantRes.id,
           organizerMessageId: organizerRes.id,
@@ -135,19 +139,20 @@ export async function sendRegistrationConfirmationEmail(
         console.log("Resend email error; falling back to SMTP.");
         // Continue to SMTP block below
       } else {
-        const hasSentAny = participantRes.ok || organizerRes.ok;
+        const orgOk = skipOrganizer ? false : organizerRes.ok;
+        const hasSentAny = participantRes.ok || orgOk;
         return {
           sent: hasSentAny,
           participantSent: participantRes.ok,
-          organizerSent: organizerRes.ok,
+          organizerSent: orgOk,
           participantError: participantRes.error,
-          organizerError: organizerRes.error,
+          organizerError: skipOrganizer ? undefined : organizerRes.error,
           provider: "resend",
           messageId: participantRes.id,
           organizerMessageId: organizerRes.id,
           error:
-            !participantRes.ok || !organizerRes.ok
-              ? `Participant: ${participantRes.error || "OK"} | Organizer: ${organizerRes.error || "OK"}`
+            !participantRes.ok || (!skipOrganizer && !organizerRes.ok)
+              ? `Participant: ${participantRes.error || "OK"} | Organizer: ${skipOrganizer ? "Skipped" : organizerRes.error || "OK"}`
               : undefined,
         };
       }
@@ -192,18 +197,20 @@ export async function sendRegistrationConfirmationEmail(
       let oErr: string | undefined;
       let oMsgId: string | undefined;
 
-      try {
-        const organizerInfo = await transporter.sendMail({
-          from: smtpFrom,
-          to: organizerEmail,
-          replyTo: record.email,
-          subject: organizerSubject,
-          html: organizerHtml,
-        });
-        oSent = true;
-        oMsgId = organizerInfo.messageId;
-      } catch (e: any) {
-        oErr = e?.message;
+      if (!skipOrganizer) {
+        try {
+          const organizerInfo = await transporter.sendMail({
+            from: smtpFrom,
+            to: organizerEmail,
+            replyTo: record.email,
+            subject: organizerSubject,
+            html: organizerHtml,
+          });
+          oSent = true;
+          oMsgId = organizerInfo.messageId;
+        } catch (e: any) {
+          oErr = e?.message;
+        }
       }
 
       return {
@@ -216,8 +223,8 @@ export async function sendRegistrationConfirmationEmail(
         messageId: pMsgId,
         organizerMessageId: oMsgId,
         error:
-          !pSent || !oSent
-            ? `Participant: ${pErr || "OK"} | Organizer: ${oErr || "OK"}`
+          !pSent || (!skipOrganizer && !oSent)
+            ? `Participant: ${pErr || "OK"} | Organizer: ${skipOrganizer ? "Skipped" : oErr || "OK"}`
             : undefined,
       };
     } catch (err: any) {
